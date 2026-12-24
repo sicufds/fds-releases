@@ -1,0 +1,91 @@
+name: Import verified FDS release
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '13,43 * * * *'
+
+permissions:
+  contents: write
+  actions: read
+concurrency: fds-distribution
+jobs:
+  import:
+    if: github.repository == 'sicufds/fds-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC: sicufds/FDS
+      PIN: 2f18ec61bfc52f5a9403bd439b095a633674920cdd4e6199893d8c878a014646
+    steps:
+      - name: Fetch signed build from successful manual main release
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $latest == v1.9.215 ]]; then
+            tag=v1.9.216
+            test "$(gh api "repos/$SRC/releases/latest" --jq .tag_name)" = "$tag" || exit 0
+            src=$(gh api "repos/$SRC/commits/$tag" --jq .sha)
+            apk=FDS-1.9.216.apk
+            curl -fsSL --retry 3 "https://github.com/$SRC/releases/download/$tag/$apk" -o "$apk"
+          else
+            gh api "repos/$SRC/actions/workflows/publish.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1" > runs.json
+            id=$(jq -r '.workflow_runs[0].id' runs.json)
+            [[ $id =~ ^[0-9]+$ ]] || exit 0
+            src=$(jq -er '.workflow_runs[0] | select(.head_repository.full_name==env.SRC and .head_branch=="main" and .conclusion=="success" and .event=="workflow_dispatch") | .head_sha' runs.json)
+            [[ "$src" =~ ^[a-f0-9]{40}$ ]]
+            gh api "repos/$SRC/actions/runs/$id/artifacts" > artifacts.json
+            asset=$(jq -r --arg name "official-fds-$src" '[.artifacts[]|select(.name==$name and .expired==false)]|first|.id' artifacts.json)
+            if [[ "$asset" == null ]]; then echo "No active signed build"; exit 0; fi
+            [[ $asset =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body > last.txt
+            if grep -Fq "https://github.com/$SRC/commit/$src" last.txt; then exit 0; fi
+            gh api "repos/$SRC/actions/artifacts/$asset/zip" > build.zip
+            apk=$(unzip -Z1 build.zip)
+            [[ "$apk" =~ ^FDS-([0-9]+\.[0-9]+\.[0-9]+)\.apk$ ]]
+            tag=v${BASH_REMATCH[1]}
+            unzip -p build.zip "$apk" > "$apk"
+          fi
+          v=${tag#v}
+          [[ $src =~ ^[a-f0-9]{40}$ ]]
+          test "$latest" != "$tag"
+          test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          verify() {
+            "$bt/apksigner" verify --min-sdk-version 30 --print-certs "$1" > cert
+            test "$(awk '/certificate SHA-256 digest:/ {print $NF}' cert)" = "$PIN"
+            "$bt/aapt" dump badging "$1" > info
+            grep -F "package: name='app.fds.android' " info | grep -F "versionName='$2'"
+            if grep -q '^application-debuggable' info; then exit 1; fi
+            grep -Ex "native-code: 'arm64-v8a' *" info
+            code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" info)
+            [[ $code =~ ^[0-9]+$ ]]
+          }
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download"
+          curl -fsSL --retry 3 "$base/$latest/FDS-${latest#v}.apk" -o previous.apk
+          verify previous.apk "${latest#v}"
+          old=$code
+          verify "$apk" "$v"
+          test "$code" -gt "$old"
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          printf '%s\n\n' '自 1.9.216 起，本仓库提供应用内更新。1.9.215 可直接升级。旧签名用户请先备份并确认可恢复，卸载会清除本地数据。' 'Android 11 及以上，ARM64 单包。' "源码 https://github.com/$SRC/commit/$src" "证书 SHA-256 $PIN" "APK SHA-256 $hash" > notes
+          gh release create "$tag" "$apk" -R "$GITHUB_REPOSITORY" --title "FDS $v" --notes-file notes --latest
+          curl -fsSL --retry 5 --retry-all-errors "$base/$tag/$apk" -o public.apk
+          cmp "$apk" public.apk
+      - name: Keep only the newest 3 FDS releases
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 只动标题为 "FDS x.y.z"、tag 为 vx.y.z 的应用发布；插件等其他发布不碰
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select((.name // "") | test("^FDS [0-9]+\\.[0-9]+\\.[0-9]+$")) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .tag_name' > tags.txt
+          sort -V -r tags.txt > sorted.txt
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          tail -n +4 sorted.txt | while read -r tag; do
+            [[ "$tag" == "$latest" ]] && continue
+            echo "delete $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          done
