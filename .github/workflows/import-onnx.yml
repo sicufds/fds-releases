@@ -1,0 +1,43 @@
+name: Import verified model runner module (one time)
+on: workflow_dispatch
+permissions:
+  contents: write
+  actions: read
+concurrency: fds-distribution
+jobs:
+  import:
+    if: github.repository == 'sicufds/fds-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: sicufds/FDS
+      COMMIT: 03ba857f6b3d84b9d7ade5731890cab3b37672e7
+      PIN: 2f18ec61bfc52f5a9403bd439b095a633674920cdd4e6199893d8c878a014646
+      TAG: onnx-1.1.0
+      APK: FDS-ONNX-1.1.0.apk
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          before=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          id=$(gh api "repos/$REPO/actions/workflows/onnx-module.yml/runs?branch=main&event=workflow_dispatch&status=success&head_sha=$COMMIT&per_page=1" --jq '.workflow_runs[0].id')
+          [[ $id =~ ^[0-9]+$ ]]
+          asset=$(gh api "repos/$REPO/actions/runs/$id/artifacts" --jq "[.artifacts[]|select(.name==\"official-onnx-$COMMIT\" and .expired==false)]|first|.id")
+          [[ $asset =~ ^[0-9]+$ ]]
+          gh api "repos/$REPO/actions/artifacts/$asset/zip" > build.zip
+          test "$(unzip -Z1 build.zip)" = "$APK"
+          unzip -p build.zip "$APK" > "$APK"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$bt/apksigner" verify --min-sdk-version 30 --print-certs "$APK" > cert
+          test "$(awk '/certificate SHA-256 digest:/ {print $NF}' cert)" = "$PIN"
+          "$bt/aapt" dump badging "$APK" > info
+          grep -F "package: name='app.fds.plugin.onnx' versionCode='2' versionName='1.1.0'" info
+          grep -Ex "native-code: 'arm64-v8a' *" info
+          if grep -q '^application-debuggable\|^uses-permission' info; then exit 1; fi
+          hash=$(sha256sum "$APK" | cut -d' ' -f1)
+          printf '%s\n\n' 'FDS 的模型运行模块：让插件在手机上运行 ONNX 模型。1.1.0 起还能在手机上练小模型，需要 FDS 1.9.329 或更新。' '在 FDS 的插件页里点「模型运行模块」就能安装和更新。它没有联网、文件和屏幕权限。' "源码 https://github.com/$REPO/commit/$COMMIT" "证书 SHA-256 $PIN" "APK SHA-256 $hash" > notes
+          gh release create "$TAG" "$APK" -R "$GITHUB_REPOSITORY" --title '模型运行模块 1.1.0' --notes-file notes --latest=false
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APK" -o public.apk
+          cmp "$APK" public.apk
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$before"
